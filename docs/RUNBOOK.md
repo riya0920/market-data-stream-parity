@@ -1,4 +1,4 @@
-# Runbook — market data pipeline
+# Runbook: market data pipeline
 
 Written for whoever is holding the pager, not for whoever wrote the code. Every
 procedure here is a script that exists in this repo, so the runbook and the code
@@ -6,7 +6,7 @@ cannot drift apart the way a hand-maintained document does.
 
 **What this covers:** gap detection, ingest lag, consumer lag, a bar that looks
 wrong, a rebuild, and a schema change. **What it does not:** anything requiring a
-broker, because there is no broker — see the *Escalation* section for what that
+broker, because there is no broker; see the *Escalation* section for what that
 means when the answer would normally be "fail over".
 
 ---
@@ -24,7 +24,7 @@ They look identical on a dashboard and need opposite responses.
 
 `run_pipeline.py` reports the last message age per symbol. **A quiet market
 produces bars; a dead feed produces silence.** If you cannot tell, assume the
-feed is down — the cost of investigating a quiet market is a few minutes, and the
+feed is down; the cost of investigating a quiet market is a few minutes, and the
 cost of publishing bars from a dead feed is a wrong number that consumers trade
 on.
 
@@ -58,7 +58,7 @@ same bars back, with the flags cleared, which is strictly worse.
 exchange timestamp to our receive time) have moved.
 
 That lag folds together three things and **they cannot be separated after the
-fact** — this is why it is recorded at capture time rather than derived later:
+fact**; this is why it is recorded at capture time rather than derived later:
 
 - network path
 - venue-side batching
@@ -81,7 +81,7 @@ partition high-water mark on each poll.
 
 1. `run_pipeline.py` reports lag per partition per group.
 2. **Check whether the lag is on one partition or all of them.** All partitions
-   means the consumer is too slow. One partition means a hot key — and with few
+   means the consumer is too slow. One partition means a hot key, and with few
    symbols this pipeline has already hit that: both symbols hashed to the same
    partition of four. Two symbols sharing a partition cannot be consumed in
    parallel however many consumers you add.
@@ -134,7 +134,7 @@ alignment was made explicit.
 2. The registry refuses breaking changes at **registration time**, before a
    single bad record is written, which is the only place it is cheap.
 3. Pick the compatibility mode by asking *who you cannot redeploy*: BACKWARD if
-   consumers upgrade first (the usual case — a consumer that cannot read history
+   consumers upgrade first (the usual case, a consumer that cannot read history
    cannot replay), FORWARD if producers do.
 4. **A green compatibility check is not a review.** Narrowing `float → int`
    passes the forward check and truncates every price on the feed. The registry
@@ -146,7 +146,7 @@ alignment was made explicit.
 
 | situation | action here | what a real deployment would do |
 |---|---|---|
-| broker node down | **not applicable** — there is no broker | fail over to a replica, ISR handles it |
+| broker node down | **not applicable**: there is no broker | fail over to a replica, ISR handles it |
 | partition leader election | **not applicable** | automatic |
 | exactly-once needed | **not available** | Kafka transactions |
 | serving layer down | restart; DuckDB is a file | fail over the cluster |
@@ -154,7 +154,7 @@ alignment was made explicit.
 
 The first three rows are the reasons to run Kafka, and `src/log.py` does not
 replace it. It implements keyed partitions, durable offsets, consumer groups and
-at-least-once delivery — enough to *test* the properties this pipeline depends
+at-least-once delivery: enough to *test* the properties this pipeline depends
 on. Replication, leader election, ISR and exactly-once are absent, so any page
 whose answer is "fail over" has no answer here.
 
