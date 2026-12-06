@@ -58,3 +58,35 @@ def test_one_symbol_keeps_its_order_in_one_partition(tmp_path):
     assert len({o.partition for o in outs}) == 1
     assert [o.offset for o in outs] == [0, 1, 2, 3, 4]
     assert [r.value["seq"] for r in log.read(outs[0].partition)] == [10, 11, 12, 13, 14]
+
+
+# ---- heartbeats: the one way to tell a quiet market from a dead connection ----
+
+T0 = 1_787_237_000_000
+
+
+def test_a_heartbeat_goes_to_feed_health_not_to_parse_trade():
+    from run_live import on_heartbeat_or_not
+    from src.ops import FeedHealth
+    health = FeedHealth()
+    assert on_heartbeat_or_not({"channel": "heartbeat"}, T0, health) is True
+    assert health.last_heartbeat_ms == T0
+    # a trade message is not a heartbeat: it goes on to parse_trade
+    assert on_heartbeat_or_not({"channel": "trade", "data": []}, T0 + 1, health) is False
+    assert health.last_heartbeat_ms == T0
+
+
+def test_silence_with_heartbeats_is_quiet_and_without_is_blind():
+    """40 s with no trades. Kraken keeps sending a heartbeat every second in
+    one case, and nothing at all in the other. Same silence, two answers."""
+    from run_live import on_heartbeat_or_not
+    from src.ops import FeedHealth
+    alive, dead = FeedHealth(), FeedHealth()
+    for h in (alive, dead):
+        h.on_tick(T0)
+        on_heartbeat_or_not({"channel": "heartbeat"}, T0, h)
+    for s in range(1, 41):                       # heartbeats keep coming
+        on_heartbeat_or_not({"channel": "heartbeat"}, T0 + s * 1000, alive)
+    now = T0 + 40_000
+    assert alive.status(now)["state"] == "QUIET"      # flag bars, do NOT page
+    assert dead.status(now)["state"] == "BLIND"       # page: connection dead

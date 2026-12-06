@@ -7,7 +7,7 @@ diffs, plus event-time bars, emit-and-revise, streaming-vs-batch parity, a
 reorder buffer, per-key watermarks, paced replay, ingest-lag distribution,
 heartbeat-vs-gap detection, a **schema registry with real compatibility
 checking**, an **operational runbook**, and a **real Kafka 4.3.1 broker the
-in-process log is now checked against**. **106 tests** (15 need a Kafka broker).
+in-process log is now checked against**. **108 tests** (15 need a Kafka broker).
 
 ```bash
 python record_session.py --seconds 45   # capture a live Kraken session
@@ -17,7 +17,7 @@ python run_parity.py                    # bar parity, gap flags, rebuild drill
 python run_analytics.py                 # analytics parity, watermarks, latency
 python run_schema.py                    # compatibility algebra, and its limit
 python run_kafka_parity.py              # in-process log vs a real broker
-python -m pytest tests -q               # 106 tests (15 skip without a broker)
+python -m pytest tests -q               # 108 tests (15 skip without a broker)
 ```
 
 See [docs/RUNBOOK.md](docs/RUNBOOK.md) for the on-call procedures: gap, ingest
@@ -188,6 +188,16 @@ overwrites the 541-trade recording the other scripts replay.
 
 A 45-second run against Kraken: **160 trades parsed, 160 recorded, 160 in the
 log, 0 rejected**, all in partition 0, ingest lag p50 1,257ms / p99 1,296ms.
+
+**Heartbeats.** Kraken sends a heartbeat message once a second, even while
+trading (measured: 26 in 25 s, 1.0 s apart). `run_live.py` used to drop them.
+Now each one goes to `FeedHealth` (`src/ops.py`) and stops there; trades also
+tell `FeedHealth` when they arrive. Any change of state is printed as it
+happens, and the run ends with the state and the alerts from
+`src/alerting.py`. The point is the case a gap check cannot settle on its own:
+40 s with no trades and heartbeats still coming is **QUIET** (flag the bars, do
+not page); 40 s with no heartbeats either is **BLIND** (page: the connection is
+dead). A 20-second run: 26 trades, 20 heartbeats, feed HEALTHY, no alerts.
 
 Still not live: the consumer groups, the bars and the archive. They run after the
 fact in `run_pipeline.py`, from the recording.
