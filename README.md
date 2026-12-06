@@ -7,7 +7,7 @@ diffs, plus event-time bars, emit-and-revise, streaming-vs-batch parity, a
 reorder buffer, per-key watermarks, paced replay, ingest-lag distribution,
 heartbeat-vs-gap detection, a **schema registry with real compatibility
 checking**, an **operational runbook**, and a **real Kafka 4.3.1 broker the
-in-process log is now checked against**. **102 tests** (15 need a Kafka broker).
+in-process log is now checked against**. **106 tests** (15 need a Kafka broker).
 
 ```bash
 python record_session.py --seconds 45   # capture a live Kraken session
@@ -17,7 +17,7 @@ python run_parity.py                    # bar parity, gap flags, rebuild drill
 python run_analytics.py                 # analytics parity, watermarks, latency
 python run_schema.py                    # compatibility algebra, and its limit
 python run_kafka_parity.py              # in-process log vs a real broker
-python -m pytest tests -q               # 102 tests (15 skip without a broker)
+python -m pytest tests -q               # 106 tests (15 skip without a broker)
 ```
 
 See [docs/RUNBOOK.md](docs/RUNBOOK.md) for the on-call procedures: gap, ingest
@@ -47,7 +47,13 @@ means no bar is ever trustworthy.
 **Emit-and-revise with consumer-visible finality.** Bars carry `is_final`,
 `revision`, and `suspect`. Late ticks inside the bound revise the bar; beyond the
 bound they go to a late-events table and mark the bar suspect; they do **not**
-retroactively change a number consumers have already acted on.
+retroactively change a number consumers have already acted on. `run_pipeline.py`
+saves that table next to the bars (`hour=<ms>/late_ticks.parquet`, read back with
+`ServingStore.late_ticks`), so a suspect bar can be traced to the trade that missed
+it. On the live recording that table is empty: `engine_ticks_from_records` orders
+each symbol's trades by event time before the bar builder sees them, so no trade
+arrives behind a newer one. Late trades show up in `run_parity.py`, which replays
+the same trades out of order on purpose.
 
 **Quality flags on the data**, not beside it. Bars adjacent to a detected gap are
 flagged, so a consumer can distinguish "quiet market" from "we were blind."

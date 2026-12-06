@@ -23,7 +23,7 @@ from src.bars import build_batch, build_streaming
 from src.feed import engine_ticks_from_records, load_recording
 from src.instruments import default_table, resolve_ticks
 from src.log import ConsumerGroup, PartitionedLog
-from src.serving import ServingStore, archive_bars, archive_ticks
+from src.serving import ServingStore, archive_bars, archive_late_ticks, archive_ticks
 
 RECORDING = ROOT / "data" / "kraken_session.jsonl"
 LOG_DIR = ROOT / "data" / "log"
@@ -151,13 +151,18 @@ def main() -> int:
     # tests/test_log_in_path.py corrupts what the log hands out and requires the
     # archived bars and ticks to show it.
     store_rows = 0
+    late_rows = 0
     for symbol in symbols:
         ticks = engine_ticks_from_records(per_symbol_ticks[symbol])
         if not ticks:
             continue
-        bars, _late, stats = build_streaming(ticks, WIDTH_MS, BOUND_MS)
+        bars, late, stats = build_streaming(ticks, WIDTH_MS, BOUND_MS)
         archive_bars(bars, symbol, ARCHIVE)
         store_rows += len(bars)
+        # The late table: trades that reached their bar after it was final.
+        # Kept next to the bars, so a suspect bar can be traced to its trades.
+        archive_late_ticks(late, symbol, ARCHIVE, WIDTH_MS)
+        late_rows += len(late)
 
     archived_values: dict[str, list] = {s: [] for s in symbols}
     for p in range(log.partitions):
@@ -176,6 +181,7 @@ def main() -> int:
     print("3. ARCHIVE (Parquet, partitioned by symbol and hour)")
     print("-" * 78)
     print("bars archived : {:,}".format(store_rows))
+    print("late ticks archived (reached a bar after it was final) : {:,}".format(late_rows))
     print("archiver lag after consuming : {}".format(arch_group.total_lag()))
 
     # ---- 4. serving --------------------------------------------------------

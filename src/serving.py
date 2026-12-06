@@ -77,6 +77,32 @@ def archive_ticks(ticks, symbol: str, out_root: Path) -> list[Path]:
     return written
 
 
+def archive_late_ticks(late, symbol: str, out_root: Path, width_ms: int) -> list[Path]:
+    """Write the late table to Parquet, next to the bars the trades missed.
+
+    These are the trades build_streaming refused because they reached their bar
+    after it was final. The bar is marked suspect either way; this file is what
+    lets someone ask WHICH trades were late and WHICH bar each one belonged to.
+    Before it existed, the late table lived only inside one function call.
+    """
+    import pandas as pd
+
+    if not late:
+        return []
+    df = pd.DataFrame([{
+        "seq": t.seq, "event_time_ms": t.event_time_ms,
+        "price_minor": t.price_minor, "size": t.size,
+        "bar_start_ms": (t.event_time_ms // width_ms) * width_ms} for t in late])
+    df["hour"] = (df.event_time_ms // HOUR_MS) * HOUR_MS
+    written = []
+    for hour, chunk in df.groupby("hour"):
+        d = out_root / "symbol={}".format(symbol.replace("/", "_")) / "hour={}".format(hour)
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / "late_ticks.parquet"
+        chunk.drop(columns=["hour"]).to_parquet(p, index=False)
+        written.append(p)
+    return written
+
 class ServingStore:
     """DuckDB over the Parquet archive."""
 
@@ -121,6 +147,19 @@ class ServingStore:
         """
         df = self.bars(symbol)
         return df[df.suspect] if len(df) else df
+
+    def late_ticks(self, symbol: str):
+        """The late table: trades that reached their bar after it was final."""
+        import pandas as pd
+
+        base = self.root / "symbol={}".format(symbol.replace("/", "_"))
+        if not list(base.glob("hour=*/late_ticks.parquet")):
+            return pd.DataFrame(columns=["seq", "event_time_ms", "price_minor",
+                                         "size", "bar_start_ms"])
+        return self.con.execute(
+            "SELECT * EXCLUDE (symbol, hour) FROM read_parquet('{}', hive_partitioning=1) "
+            "ORDER BY event_time_ms, seq".format(
+                self._glob("late_ticks", symbol).replace("\\", "/"))).fetchdf()
 
     def hours_available(self, symbol: str) -> list[int]:
         base = self.root / "symbol={}".format(symbol.replace("/", "_"))
