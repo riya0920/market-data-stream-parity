@@ -222,3 +222,26 @@ class Registry:
                      if not k.startswith("__")}, None)
         return ({k: v for k, v in envelope.items()
                  if not k.startswith("__")}, self.get(subject, version))
+
+
+# ------------------------------------------------- the log's own trade record
+
+# What run_live.py and run_pipeline.py write into the log. Prices and sizes are
+# whole numbers (minor units), so a float sneaking in is a real change of
+# meaning, and the check refuses it.
+LOG_TRADE_SUBJECT = "log_trade"
+LOG_TRADE_V1 = [
+    Field("seq", "int"),
+    Field("event_time_ms", "int"),
+    Field("price_minor", "int"),
+    Field("size", "int"),
+    Field("symbol", "string"),
+    Field("instrument_id", "string"),
+]
+
+
+def log_trade_registry() -> Registry:
+    """A registry with the log's trade schema registered as v1."""
+    reg = Registry()
+    reg.register(Schema(LOG_TRADE_SUBJECT, 1, list(LOG_TRADE_V1)))
+    return reg

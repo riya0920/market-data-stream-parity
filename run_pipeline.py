@@ -23,6 +23,7 @@ from src.bars import build_batch, build_streaming
 from src.feed import engine_ticks_from_records, load_recording
 from src.instruments import default_table, resolve_ticks
 from src.log import ConsumerGroup, PartitionedLog
+from src.schema_registry import LOG_TRADE_SUBJECT, log_trade_registry
 from src.serving import ServingStore, archive_bars, archive_late_ticks, archive_ticks
 
 RECORDING = ROOT / "data" / "kraken_session.jsonl"
@@ -85,7 +86,10 @@ def main() -> int:
     # Only resolved ticks enter the log; rejects are held out above, not dropped
     # here. Each record now carries its instrument_id, so a consumer never has to
     # re-derive identity from the raw symbol string it happened to be written as.
-    log = PartitionedLog(LOG_DIR, partitions=4)
+    # Schema check ON: every record is validated against log_trade v1 and
+    # stamped with its version on the write (src/schema_registry.py).
+    log = PartitionedLog(LOG_DIR, partitions=4, registry=log_trade_registry(),
+                         subject=LOG_TRADE_SUBJECT)
     written = log.append_many([
         (t.symbol, {"seq": t.seq, "event_time_ms": t.event_time_ms,
                     "price_minor": t.price_minor, "size": t.size,
@@ -96,6 +100,8 @@ def main() -> int:
     print("1. DURABLE PARTITIONED LOG")
     print("-" * 78)
     print("records appended : {:,}".format(written))
+    print("schema check     : every record checked against {} v1 and stamped, {} refused".format(
+        LOG_TRADE_SUBJECT, log.rejected))
     for p in range(log.partitions):
         keys = {r.key for r in log.read(p)}
         print("  partition {} : {:>5,} records  keys={}".format(

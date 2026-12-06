@@ -7,7 +7,7 @@ diffs, plus event-time bars, emit-and-revise, streaming-vs-batch parity, a
 reorder buffer, per-key watermarks, paced replay, ingest-lag distribution,
 heartbeat-vs-gap detection, a **schema registry with real compatibility
 checking**, an **operational runbook**, and a **real Kafka 4.3.1 broker the
-in-process log is now checked against**. **108 tests** (15 need a Kafka broker).
+in-process log is now checked against**. **111 tests** (15 need a Kafka broker).
 
 ```bash
 python record_session.py --seconds 45   # capture a live Kraken session
@@ -17,12 +17,14 @@ python run_parity.py                    # bar parity, gap flags, rebuild drill
 python run_analytics.py                 # analytics parity, watermarks, latency
 python run_schema.py                    # compatibility algebra, and its limit
 python run_kafka_parity.py              # in-process log vs a real broker
-python -m pytest tests -q               # 108 tests (15 skip without a broker)
+python -m pytest tests -q               # 111 tests (15 skip without a broker)
 ```
 
 See [docs/RUNBOOK.md](docs/RUNBOOK.md) for the on-call procedures: gap, ingest
 lag, consumer lag, a bar that looks wrong, a rebuild, a schema change, written
-for whoever is holding the pager rather than whoever wrote the code.
+for whoever is holding the pager rather than whoever wrote the code. Every alert
+from `src/alerting.py` names its section (`RUNBOOK` / `runbook_for`), and a test
+checks that each named section exists.
 
 ## Why in-process, and what that costs
 
@@ -371,6 +373,14 @@ registered schema cannot be adopted on a live feed, and an un-adoptable control
 is not a control, so records written before a subject was registered stay
 readable, and a caller with no registry gets the old behaviour.
 
+**Now switched on in both writers.** `run_live.py` and `run_pipeline.py` open
+their log with `log_trade_registry()`: every record is checked against
+`log_trade` v1 (seq, event_time_ms, price_minor, size as whole numbers; symbol,
+instrument_id as text) and stamped with `__subject` and `__version`. In
+`run_live.py` a refused record is still in the recording (way 1) and goes to the
+rejects file with a `schema:` reason. Real runs: `run_pipeline.py` 541 records
+checked, 0 refused; a 20 s live run 73 trades, 0 refused.
+
 ## What is NOT built
 
 1. **A multi-broker cluster.** The broker is real and there is exactly one, so
@@ -431,11 +441,12 @@ readable, and a caller with no registry gets the old behaviour.
    alert in front of it is a document read after somebody noticed.
 7. **Sustained-load capacity numbers.** The recorded session is ~1.3 ticks/sec
    of real venue traffic, far too thin to establish a throughput ceiling.
-8. **Schema enforcement is opt-in.** `PartitionedLog(registry=..., subject=...)`
-   validates and stamps on the write and refuses a batch whole if any record
-   fails. It is opt-in on purpose -- a log that will not start without a
-   registered schema cannot be adopted on a live feed -- which means a caller
-   who omits the registry gets the old unchecked behaviour.
+8. **Schema enforcement is opt-in for other callers.** Both writers in this
+   repo now pass a registry. `PartitionedLog` itself still accepts no registry
+   on purpose (a log that will not start without a registered schema cannot be
+   adopted on a live feed), so a new caller who omits it gets the old unchecked
+   behaviour. The HTTP registry service is not on the write path: the writers
+   use the in-process registry.
 9. **No ISO identity on the instrument_id.** A crypto venue has no ISO **MIC**
    and a spot pair has no **ISIN** or FIGI, so `venue` here is the string
    `"kraken"` and `instrument_id` is `kraken:BASE-QUOTE`, not a cross-venue

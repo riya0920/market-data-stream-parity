@@ -33,7 +33,9 @@ from src.feed import KRAKEN_WS, parse_trade
 from src.instruments import default_table, resolve_ticks
 from src.log import PartitionedLog
 from src.ops import FeedHealth, IngestLag
-from src.alerting import evaluate
+from src.alerting import evaluate, runbook_for
+from src.instruments import Reject
+from src.schema_registry import IncompatibleSchema, LOG_TRADE_SUBJECT, log_trade_registry
 
 # A separate file, so a live run never overwrites the 541-trade recording that
 # run_pipeline.py and the tests replay.
@@ -74,17 +76,26 @@ def fan_out(tick, table, log: PartitionedLog, rec_fh, rej_fh):
         rej_fh.flush()
         return r
     _, iid = resolved[0]
-    return log.append(tick.symbol, {
-        "seq": tick.seq, "event_time_ms": tick.event_time_ms,
-        "price_minor": tick.price_minor, "size": tick.size,
-        "symbol": tick.symbol, "instrument_id": iid})
+    try:
+        # The log checks the record against the registered schema on the write.
+        return log.append(tick.symbol, {
+            "seq": tick.seq, "event_time_ms": tick.event_time_ms,
+            "price_minor": tick.price_minor, "size": tick.size,
+            "symbol": tick.symbol, "instrument_id": iid})
+    except IncompatibleSchema as e:
+        r = Reject(tick.symbol, "schema: {}".format(e), tick.seq)
+        rej_fh.write(json.dumps({"symbol": r.symbol, "reason": r.reason,
+                                 "seq": r.seq}) + "\n")
+        rej_fh.flush()
+        return r
 
 
 async def run(seconds: float, symbols: list[str]) -> dict:
     import websockets
 
     table = default_table()                       # loaded once, before connecting
-    log = PartitionedLog(LOG_DIR, partitions=4)
+    log = PartitionedLog(LOG_DIR, partitions=4, registry=log_trade_registry(),
+                         subject=LOG_TRADE_SUBJECT)
     RECORDING.parent.mkdir(parents=True, exist_ok=True)
 
     counts = {"ticks": 0, "appended": 0, "rejected": 0, "silences": 0, "heartbeats": 0}
@@ -98,6 +109,9 @@ async def run(seconds: float, symbols: list[str]) -> dict:
         if st["state"] != state:
             print("FEED  {} -> {}: {}".format(state, st["state"], st["action"]))
             state = st["state"]
+            for a in evaluate(health, IngestLag(samples=list(lags)).report(), now_ms):
+                print("ALERT {:<5} {:<20} -> {}  | runbook: {}".format(
+                    a.severity, a.rule, a.owner, runbook_for(a)))
     loop = asyncio.get_event_loop()
     started = loop.time()
 
@@ -138,6 +152,7 @@ async def run(seconds: float, symbols: list[str]) -> dict:
     counts["lag_p50_ms"] = lags[len(lags) // 2] if lags else None
     counts["lag_p99_ms"] = lags[int(len(lags) * 0.99)] if lags else None
     counts["partitions"] = {p: log.high_water_mark(p) for p in range(log.partitions)}
+    counts["schema_refused"] = log.rejected
     now_ms = int(datetime.now().timestamp() * 1000)
     counts["health"] = health.status(now_ms)
     counts["alerts"] = evaluate(health, IngestLag(samples=list(lags)).report(), now_ms)
@@ -158,6 +173,8 @@ def main() -> int:
     print("trades parsed      : {}".format(c["ticks"]))
     print("way 1  recorded    : {}  ({})".format(c["ticks"], RECORDING.name))
     print("way 2  in the log  : {}   rejected: {}".format(c["appended"], c["rejected"]))
+    print("schema check       : every log record checked against {} v1, {} refused".format(
+        LOG_TRADE_SUBJECT, c["schema_refused"]))
     print("log records per partition (whole log): {}".format(c["partitions"]))
     print("ingest lag p50 / p99 : {}ms / {}ms".format(c["lag_p50_ms"], c["lag_p99_ms"]))
     print("20 s silences      : {}".format(c["silences"]))
@@ -165,7 +182,8 @@ def main() -> int:
     print("heartbeats         : {}   feed now: {} ({})".format(c["heartbeats"], h["state"], h["action"]))
     print("data gaps / heartbeat losses : {} / {}".format(h["data_gaps"], h["heartbeat_losses"]))
     for a in c["alerts"]:
-        print("ALERT {:<5} {:<20} {}  -> {}".format(a.severity, a.rule, a.detail, a.owner))
+        print("ALERT {:<5} {:<20} {}  -> {}  | runbook: {}".format(
+            a.severity, a.rule, a.detail, a.owner, runbook_for(a)))
     ok = c["ticks"] == c["appended"] + c["rejected"]
     print("every trade went both ways (recorded = logged + rejected): {}".format(ok))
     return 0 if ok else 1

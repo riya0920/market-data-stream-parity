@@ -90,3 +90,29 @@ def test_silence_with_heartbeats_is_quiet_and_without_is_blind():
     now = T0 + 40_000
     assert alive.status(now)["state"] == "QUIET"      # flag bars, do NOT page
     assert dead.status(now)["state"] == "BLIND"       # page: connection dead
+
+
+# ---- schema check on the live write ----
+
+def test_the_live_log_refuses_a_record_with_the_wrong_shape(tmp_path):
+    """A good trade is stamped log_trade v1. A trade whose price is a decimal
+    instead of whole cents is refused by the schema check: it is still in the
+    recording (way 1), it goes to rejects with a reason, and never reaches the log."""
+    from src.schema_registry import LOG_TRADE_SUBJECT, log_trade_registry
+    table = load_reference_table()
+    log = PartitionedLog(tmp_path / "log", partitions=4,
+                         registry=log_trade_registry(), subject=LOG_TRADE_SUBJECT)
+    rec, rej = io.StringIO(), io.StringIO()
+    good = _tick(1, "BTC/USD")
+    bad = LiveTick(seq=2, event_time_ms=good.event_time_ms + 1, recv_time_ms=good.recv_time_ms + 1,
+                   price_minor=71438.2, size=27_996, symbol="BTC/USD", side="buy")
+
+    out_good = fan_out(good, table, log, rec, rej)
+    out_bad = fan_out(bad, table, log, rec, rej)
+
+    assert out_good.value["__subject"] == "log_trade" and out_good.value["__version"] == 1
+    assert out_bad.reason.startswith("schema:") and "price_minor" in out_bad.reason
+    assert len(rec.getvalue().splitlines()) == 2                 # way 1 has both
+    assert [json.loads(l)["seq"] for l in rej.getvalue().splitlines()] == [2]
+    assert sum(log.high_water_mark(p) for p in range(4)) == 1   # only the good one
+    assert log.rejected == 1

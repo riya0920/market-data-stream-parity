@@ -203,3 +203,18 @@ def test_the_state_is_exportable_as_metrics():
     assert "# TYPE feed_ingest_lag_ms gauge" in text
     for line in text.strip().splitlines():
         assert line.startswith("#") or len(line.split()) == 2, line
+
+
+def test_every_alert_rule_points_to_a_runbook_section_that_exists():
+    """Each alert names where the on-call person goes next, and that section
+    really is in docs/RUNBOOK.md."""
+    import re
+    from pathlib import Path
+    from src.alerting import RUNBOOK, runbook_for, Alert
+    text = (Path(__file__).resolve().parents[1] / "docs" / "RUNBOOK.md").read_text(encoding="utf-8")
+    headings = set(re.findall(r"^## (\d+)\.", text, flags=re.M))
+    for rule, where in RUNBOOK.items():
+        n = re.search(r"section (\d+)", where).group(1)
+        assert n in headings, (rule, where)
+    assert "section 0" in runbook_for(Alert("page", "heartbeat_lost", "", "", "feed team"))
+    assert "section 8" in runbook_for(Alert("warn", "something_new", "", "", "x"))

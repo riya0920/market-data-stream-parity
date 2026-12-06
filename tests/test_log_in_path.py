@@ -121,3 +121,15 @@ def test_pipeline_bars_match_the_source_when_the_log_is_honest(tmp_path, monkeyp
                     row.volume, row.tick_count) == (
                 b.open_minor, b.high_minor, b.low_minor, b.close_minor,
                 b.volume, b.tick_count)
+
+
+def test_pipeline_log_records_are_schema_checked_and_stamped(tmp_path, monkeypatch):
+    """run_pipeline.py's log now checks every record against log_trade v1 on
+    the write and stamps the version, so a reader knows which shape wrote it."""
+    import json
+    _run_pipeline(tmp_path, monkeypatch, _ticks(50))
+    lines = [json.loads(l) for f in sorted((tmp_path / "log").glob("partition-*.log"))
+             for l in f.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 50
+    assert all(l["value"]["__subject"] == "log_trade" and l["value"]["__version"] == 1
+               for l in lines)

@@ -80,6 +80,22 @@ class AlertConfig:
     session_aware: bool = True
 
 
+# Where the on-call person goes next, for each rule (docs/RUNBOOK.md). An alert
+# with no procedure behind it is a page that teaches nothing.
+RUNBOOK = {
+    "heartbeat_lost": "docs/RUNBOOK.md section 0 (feed down or market quiet?)",
+    "no_data_in_session": "docs/RUNBOOK.md section 1 (gap detected)",
+    "data_gap_outside_session": "docs/RUNBOOK.md section 1 (gap detected)",
+    "ingest_lag_high": "docs/RUNBOOK.md section 2 (ingest lag has grown)",
+    "ingest_lag_elevated": "docs/RUNBOOK.md section 2 (ingest lag has grown)",
+    "clock_skew": "docs/RUNBOOK.md section 2 (ingest lag has grown)",
+}
+
+
+def runbook_for(alert) -> str:
+    return RUNBOOK.get(alert.rule, "docs/RUNBOOK.md section 8 (escalation)")
+
+
 def in_session(wall_ms: int) -> bool:
     """Is this instant inside the regular US equities session?
 
