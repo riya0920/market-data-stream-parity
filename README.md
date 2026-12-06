@@ -1,22 +1,23 @@
 # DATA-3: Real-Time Market Data Pipeline
 
-**Status: ~97%.** Runs on a **real Kraken feed**, through a durable partitioned
+Runs on a **real Kraken feed**, through a durable partitioned
 log with consumer groups and committed offsets, into a Parquet archive with a
 DuckDB serving layer, with a rebuild drill that recomputes from the archive and
 diffs, plus event-time bars, emit-and-revise, streaming-vs-batch parity, a
 reorder buffer, per-key watermarks, paced replay, ingest-lag distribution,
 heartbeat-vs-gap detection, a **schema registry with real compatibility
 checking**, an **operational runbook**, and a **real Kafka 4.3.1 broker the
-in-process log is now checked against**. **46 tests.**
+in-process log is now checked against**. **102 tests** (15 need a Kafka broker).
 
 ```bash
 python record_session.py --seconds 45   # capture a live Kraken session
+python run_live.py --seconds 60         # live: each trade -> recording AND -> log
 python run_pipeline.py                  # log -> consumers -> archive -> serving
 python run_parity.py                    # bar parity, gap flags, rebuild drill
 python run_analytics.py                 # analytics parity, watermarks, latency
 python run_schema.py                    # compatibility algebra, and its limit
 python run_kafka_parity.py              # in-process log vs a real broker
-python -m pytest tests -q               # 46 tests
+python -m pytest tests -q               # 102 tests (15 skip without a broker)
 ```
 
 See [docs/RUNBOOK.md](docs/RUNBOOK.md) for the on-call procedures: gap, ingest
@@ -90,6 +91,26 @@ edge bars from a partial tick population and produces two wrong bars that look
 exactly like a parity bug. That's the real trap in a reprocessing runbook, and it
 bit this build before the alignment was made explicit.
 
+## Instrument identity
+
+The wire is not a stable name for an instrument. Kraken alone spells one pair
+four ways: the WebSocket sends `BTC/USD`, the REST `wsname` is `XBT/USD`, the
+`altname` is `XBTUSD`, and the pair key is `XXBTZUSD` with legacy `X`/`Z`-prefixed
+asset codes. A downstream join keyed on the raw string would split one order book
+into three and lose ticks to whichever spelling it did not expect.
+
+`src/instruments.py` builds an instrument table from Kraken's public `AssetPairs`
+endpoint (the response is cached; a committed snapshot under `reference/` makes
+the resolution deterministic and offline) and resolves **every tick to exactly
+one `instrument_id`** (`kraken:BTC-USD`) before it enters the log. The legacy
+codes are handled with an **explicit alias table** (`XXBT → BTC`, `ZUSD → USD`,
+…), not a "strip the leading X" rule, which happens to work for `XXBT` and then
+mangles `XXRP → RP`. The alias map is *injective* (no two codes collapse to one
+symbol, so normalization can never merge two assets) and *total* over the
+reference data (nothing legacy leaks through unmapped). A tick that resolves to
+nothing goes to a **rejects table with a reason, never dropped silently**, which
+is the difference between "we saw zero of that symbol" and "we threw it away."
+
 ## Derived analytics, and the bug they exposed
 
 `python run_analytics.py` computes VWAP, realised volatility and σ-jump flags
@@ -140,6 +161,33 @@ receive time. That lag folds together the network path, venue-side batching and
 clock offset, and it cannot be reconstructed after the fact, which is why it is
 recorded at capture time rather than derived later.
 
+### Live into the log (`python run_live.py`)
+
+`record_session.py` only writes the file; the log is filled later, from the
+file. `run_live.py` closes that gap: inside the receive loop, every trade
+`parse_trade` returns goes two ways at once:
+
+```
+Kraken -> parse_trade -> LiveTick
+                           |-> way 1: one line in data/live_session.jsonl (raw copy)
+                           |-> way 2: InstrumentTable -> instrument_id -> PartitionedLog
+```
+
+Way 1 always happens first, so the raw copy holds every trade, including one the
+instrument table cannot place. Way 2 sends each trade to exactly one place: the
+log, or `data/live_rejects.jsonl` with a reason. The run ends by checking
+`recorded = logged + rejected`. It writes to its own files, so a live run never
+overwrites the 541-trade recording the other scripts replay.
+`tests/test_live_fanout.py` checks the fan-out offline.
+
+A 45-second run against Kraken: **160 trades parsed, 160 recorded, 160 in the
+log, 0 rejected**, all in partition 0, ingest lag p50 1,257ms / p99 1,296ms.
+
+Still not live: the consumer groups, the bars and the archive. They run after the
+fact in `run_pipeline.py`, from the recording.
+
+### The rest of the pipeline, from the recording
+
 The pipeline then runs: durable partitioned log → two consumer groups at
 independent offsets → event-time bars → Parquet archive partitioned by symbol
 and hour → DuckDB serving → rebuild drill (16 bars recomputed from the archive,
@@ -154,6 +202,41 @@ Two things the real run surfaced that generated data had not:
   partition of four. That is hash partitioning working as designed and being as
   inconvenient as it is in production: two symbols sharing a partition cannot be
   consumed in parallel however many consumers you add.
+
+## Bug I found: the log was beside the pipeline, not in it
+
+**What it was.** `run_pipeline.py` and `run_pipeline_backend.py` wrote every
+tick into the log and drained it with a consumer group, then built the bars (and
+the archive) from the recording instead of from the records the consumer read.
+The drained records were collected and never used. So the log was written, read
+and thrown away: a lossy broker or a mangled record could not change a single
+bar, the rebuild drill compared two copies of the recording, and the "identical
+fingerprint on Kafka" result could not fail.
+
+**How I found it.** Reading `run_pipeline.py` line by line: `per_symbol_ticks`
+is filled by the bars consumer and never read again, and the bars come from
+`to_engine_ticks(live, ...)`. `run_pipeline_backend.py` had the same shape. To
+prove it, I corrupted every record coming out of the log (price set to 1), and
+the bar fingerprint stayed `d712581cd09daf07`.
+
+**The fix.** `engine_ticks_from_records()` in `src/feed.py` turns drained record
+values into ticks. Both scripts now build bars from the bars group's records and
+archive ticks from the archiver group's records. `tests/test_log_in_path.py`
+corrupts what the log hands out and requires the archived bars, the archived
+ticks and the backend fingerprint to change (all fail on the old code), plus a
+guard that an honest log gives exactly the same bars as the source.
+
+| | before | after |
+|---|---|---|
+| fingerprint, file backend, real recording | `d712581cd09daf07` | `d712581cd09daf07` |
+| same, every drained record corrupted | `d712581cd09daf07` (unchanged) | `cc1696ca5bf0cbc4` (changes) |
+| `run_pipeline.py` output | 16 bars, rebuild 0 differing | identical |
+
+No number moved: the log was faithful all along, it just was not being tested.
+**The Kafka fingerprint has not been re-measured since the fix**, because no
+broker was running. The Kafka `d712581cd09daf07` in `docs/BACKEND_PARITY.md`
+came from the old code, so it shows only that 541 records went in and 541 came
+out.
 
 ## Schema evolution, and where a registry stops helping
 
@@ -281,7 +364,11 @@ readable, and a caller with no registry gets the old behaviour.
 2. ~~**Kafka on the pipeline's own path.**~~ **DONE**: `src/backend.py` puts
    one interface over both logs and `run_pipeline_backend.py` runs the real
    pipeline on either, producing an identical bar fingerprint
-   (`d712581cd09daf07`). Three claims were refuted by running it: the two
+   (`d712581cd09daf07`). Until the fix described in *Bug I found* above, those
+   bars were built from the recording rather than the drained records, so the
+   match held by construction; the file backend is now verified from its own
+   records and the Kafka run needs repeating on a broker. Three claims were
+   refuted by running it: the two
    backends put the same key in **different** partitions (so committed offsets
    do not port), Kafka's record grouping **varies between runs**, and waiting on
    `describe_topics` does not fix the produce race. See `docs/BACKEND_PARITY.md`.
@@ -333,3 +420,26 @@ readable, and a caller with no registry gets the old behaviour.
    fails. It is opt-in on purpose -- a log that will not start without a
    registered schema cannot be adopted on a live feed -- which means a caller
    who omits the registry gets the old unchecked behaviour.
+9. **No ISO identity on the instrument_id.** A crypto venue has no ISO **MIC**
+   and a spot pair has no **ISIN** or FIGI, so `venue` here is the string
+   `"kraken"` and `instrument_id` is `kraken:BASE-QUOTE`, not a cross-venue
+   identifier. Two venues' `BTC/USD` are genuinely different books and this
+   layer does not pretend otherwise. The crosswalk that maps a symbol to an
+   equities identifier -- MIC, ISIN, FIGI -- lives in the separate
+   **instrument-reference-data** repo, not here; this project normalizes within
+   one venue and stops at its boundary.
+
+## Spec coverage
+
+What the original brief asked for, and whether it is in this project:
+
+| Asked for | In this project? |
+|---|---|
+| Take a live real-time feed, plus a replay tool that can inject disorder (out-of-order, duplicates, gaps) | Partial - the replay harness injects the disorder; `run_live.py` sends each live Kraken trade to the recording and the log as it arrives; bars, archive and serving still run afterwards from the recording |
+| Build the pipeline on Kafka and a stream processor into a time-series database, with a Parquet archive | Yes |
+| Build price bars (1s/1m/5m) using event-time, and revise a bar when a late tick arrives | Yes |
+| The centerpiece: recompute all bars from the archive and prove the live and batch numbers match exactly | Yes (`docs/BACKEND_PARITY.md`) |
+| Detect feed gaps/silence and flag the affected bars as suspect | Yes |
+| Remove duplicate ticks, checked against the known replay truth | Yes |
+| Compute live analytics in the stream (rolling VWAP, volatility, price-jump flags) | Yes |
+| Ops metrics, alerts, and a runbook for feed loss and rebuilding a corrupted hour | Yes - metrics/alerting + `docs/RUNBOOK.md`; the Grafana wiring is documented rather than hosted |
