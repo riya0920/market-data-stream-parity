@@ -1,16 +1,19 @@
-"""Streaming vs batch parity, plus the rebuild drill.
+"""Streaming vs batch parity.
 
 Two parity runs, and the difference between them is the whole lesson:
 
-  A) streaming (disordered arrivals) vs batch over the SAME surviving ticks
-     -- this must be EXACT. Any mismatch is a bug in the streaming path.
+  A) streaming (disordered arrivals) vs batch over the SAME surviving ticks.
+     Every mismatch must be PROVED to come from beyond-bound late ticks:
+     put each bar's own late ticks back and it must equal batch.
   B) streaming vs batch over the ORIGINAL ticks (including the ones the feed
-     gap swallowed) -- this must NOT be exact, and the gap-detection flags are
-     what tell a consumer which bars to distrust. A pipeline that reported
-     "parity: 100%" here would be lying by choosing a convenient baseline.
+     gap swallowed). This must NOT be exact, and the gap flags are what tell
+     a consumer which bars to distrust.
+
+Exits 1 if any mismatch is unexplained, so CI can catch it.
 """
 from __future__ import annotations
 
+import copy
 import sys
 import time
 from pathlib import Path
@@ -18,10 +21,34 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from src.bars import build_batch, build_streaming, parity
+from src.bars import _apply, _bucket, build_batch, build_streaming, parity
 from src.replay import DisorderConfig, generate_session, replay
 
 WIDTH_MS = 60_000
+
+
+def explain(mismatched, late_events, width_ms):
+    """Prove each mismatch instead of trusting its label.
+
+    For every mismatched bar: copy it, apply ITS OWN late ticks to the copy,
+    and compare with batch again. If they now match, the late ticks are the
+    whole difference. If not, something else is wrong.
+    Returns (explained, unexplained), two lists of bucket starts.
+    """
+    late_by_bucket = {}
+    for t in late_events:
+        late_by_bucket.setdefault(_bucket(t.event_time_ms, width_ms), []).append(t)
+
+    explained, unexplained = [], []
+    for k, s_bar, b_bar in mismatched:
+        fixed = copy.deepcopy(s_bar)          # never touch the real, final bar
+        for t in late_by_bucket.get(k, []):
+            _apply(fixed, t, k)
+        if fixed.key() == b_bar.key():
+            explained.append(k)
+        else:
+            unexplained.append(k)
+    return explained, unexplained
 
 
 def main() -> int:
@@ -64,28 +91,24 @@ def main() -> int:
     batch_surviving = build_batch(surviving, WIDTH_MS)
     a = parity(stream_bars, batch_surviving)
     print("\n" + "=" * 76)
-    print("PARITY A: streaming vs batch, SAME ticks (must be exact)")
+    print("PARITY A: streaming vs batch, SAME ticks")
     print("-" * 76)
     print("bars batch / stream       : {:,} / {:,}".format(a["bars_batch"], a["bars_stream"]))
     print("mismatched bars           : {}".format(len(a["mismatched"])))
     print("bars only in one side     : {} / {}".format(
         len(a["only_in_stream"]), len(a["only_in_batch"])))
     print("mismatches per million    : {:.1f}".format(a["mismatches_per_million"]))
-    # Documented, bounded exception list. Beyond-bound late ticks are excluded
-    # from their bars ON PURPOSE -- revising a finalised bar would silently
-    # change a number consumers already acted on -- so batch, which sees every
-    # tick at once, legitimately disagrees on exactly those bars. The claim is
-    # not "no mismatches"; it is "every mismatch is one of these, and every one
-    # of them is flagged suspect on the data".
-    explained, unexplained = [], []
-    for k, s_bar, b_bar in a["mismatched"]:
-        (explained if s_bar.suspect and "late tick" in s_bar.suspect_reason
-         else unexplained).append(k)
-    print("mismatched, explained by beyond-bound late ticks : {}".format(len(explained)))
-    print("mismatched, UNEXPLAINED                          : {}".format(len(unexplained)))
+
+    # The old check only read the label. Kept here so you can compare.
+    labelled = sum(1 for _, s_bar, _ in a["mismatched"]
+                   if s_bar.suspect and "late tick" in s_bar.suspect_reason)
+    explained, unexplained = explain(a["mismatched"], late, WIDTH_MS)
+    print("mismatched with the late-tick label (old check) : {}".format(labelled))
+    print("match batch after their own late ticks go back  : {}".format(len(explained)))
+    print("still differ (UNEXPLAINED)                      : {}".format(len(unexplained)))
     print("VERDICT                   : {}".format(
         "EXACT" if a["exact"] else
-        ("EXACT except {} documented late-arrival exceptions, all flagged suspect"
+        ("EXACT except {} bars, each proved to differ only by its own late ticks"
          .format(len(explained)) if not unexplained else
          "UNEXPLAINED MISMATCHES -- streaming path is wrong")))
     for k in unexplained[:5]:
@@ -108,44 +131,10 @@ def main() -> int:
     print("   present and flagged    : {}".format(flagged))
     print("   absent entirely        : {}  <- a consumer sees a HOLE, not a wrong bar"
           .format(missing))
-    print("\nThis is the number that matters operationally: data lost to a feed")
-    print("outage cannot be recovered by cleverness, so the requirement is that a")
-    print("consumer can always tell the difference between 'quiet market' and")
-    print("'we were blind'. Flags live ON the bars, not only in an alert.")
-
-    # ---- rebuild drill -----------------------------------------------------
-    print("\n" + "=" * 76)
-    print("REBUILD DRILL: recompute one hour from the archive")
-    print("-" * 76)
-    span_ms = truth[-1].event_time_ms - truth[0].event_time_ms
-    # The window MUST be aligned to bar boundaries. Rebuilding an arbitrary
-    # timespan re-derives the edge bars from a partial tick population and
-    # produces two bars that are wrong in a way that looks like a parity bug.
-    # This is the actual trap in a reprocessing runbook, so the alignment is
-    # explicit rather than incidental.
-    raw_start = truth[0].event_time_ms + span_ms // 3
-    hour_start = (raw_start // WIDTH_MS) * WIDTH_MS
-    hour_end = min(hour_start + 3_600_000, truth[-1].event_time_ms)
-    hour_end = (hour_end // WIDTH_MS) * WIDTH_MS
-    print("session span              : {:.2f} hours".format(span_ms / 3_600_000))
-    print("window (bar-aligned)      : [{}, {})".format(hour_start, hour_end))
-    window = [t for t in surviving if hour_start <= t.event_time_ms < hour_end]
-    t0 = time.perf_counter()
-    rebuilt = build_batch(window, WIDTH_MS)
-    secs = time.perf_counter() - t0
-    compared = [k for k in rebuilt if hour_start <= k < hour_end]
-    diffs = [k for k in compared if rebuilt[k].key() != batch_surviving[k].key()]
-    same = not diffs
-    print("ticks in window           : {:,}".format(len(window)))
-    print("bars rebuilt              : {:,} in {:.3f}s".format(len(rebuilt), secs))
-    print("bars compared             : {:,}".format(len(compared)))
-    print("bars differing            : {}".format(len(diffs)))
-    print("matches the original bars : {}".format(same))
-    print("\nA rebuild that reproduces the archive bit-for-bit is what makes a")
-    print("logic fix safe to deploy: you can replay history through the new code")
-    print("and diff, instead of arguing about what the old code would have done.")
     print("=" * 76)
-    return 0 if not unexplained and same else 1
+
+    bad = unexplained or a["only_in_stream"] or a["only_in_batch"]
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

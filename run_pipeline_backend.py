@@ -32,7 +32,7 @@ sys.path.insert(0, str(ROOT))
 
 from src import backend as be
 from src.bars import build_streaming
-from src.feed import load_recording, to_engine_ticks
+from src.feed import engine_ticks_from_records, load_recording
 
 RECORDING = ROOT / "data" / "kraken_session.jsonl"
 LOG_DIR = ROOT / "data" / "log_backend"
@@ -100,10 +100,14 @@ def run_once(kind: str, ticks) -> dict:
     for r in records:
         by_symbol.setdefault(r.value["symbol"], []).append(r.value)
 
+    # Bars from the DRAINED records, which is the only way the fingerprint can
+    # say anything about the backend. An earlier version grouped the drained
+    # records here and then built bars from `ticks` -- the recording -- so the
+    # fingerprint matched on Kafka by construction and would have matched if
+    # the broker had returned garbage (tests/test_log_in_path.py).
     bars_by_symbol = {}
     for symbol, rows in sorted(by_symbol.items()):
-        engine = to_engine_ticks(
-            [t for t in ticks if t.symbol == symbol], symbol)
+        engine = engine_ticks_from_records(rows)
         if not engine:
             continue
         bars, _late, _stats = build_streaming(engine, WIDTH_MS, BOUND_MS)

@@ -5,7 +5,7 @@ procedure here is a script that exists in this repo, so the runbook and the code
 cannot drift apart the way a hand-maintained document does.
 
 **What this covers:** gap detection, ingest lag, consumer lag, a bar that looks
-wrong, a rebuild, and a schema change. **What it does not:** anything requiring a
+wrong, a rebuild, a pair that stops resolving, and a schema change. **What it does not:** anything requiring a
 broker, because there is no broker; see the *Escalation* section for what that
 means when the answer would normally be "fail over".
 
@@ -125,7 +125,38 @@ alignment was made explicit.
 
 ---
 
-## 6. A producer wants to change the schema
+## 6. A pair stops resolving (ticks landing in the rejects table)
+
+**Signal:** `run_pipeline.py`'s instrument-identity section reports a non-zero
+**rejected** count, and the rejects table lists a symbol with a reason. Those
+ticks did **not** enter the log; they are held, not dropped, so this is
+recoverable rather than a data-loss incident.
+
+1. **Read the reason.** `no instrument in the kraken reference table for '<sym>'`
+   means the symbol resolved to nothing; `missing symbol on tick` means the tick
+   arrived without one and the parser upstream is the suspect, not the table.
+2. **Is the pair new, or renamed?** The instrument table is built from a cached
+   `AssetPairs` response. A pair Kraken listed after the cache was written is
+   absent until the cache is refreshed. Refresh it:
+
+   ```bash
+   python -c "from src.instruments import load_asset_pairs; load_asset_pairs(force=True)"
+   ```
+
+   Then re-run and confirm the reject clears. If it does not, the symbol is not a
+   Kraken pair spelling: check the feed subscription, not the table.
+3. **Do not "fix" it by adding a string rule.** The alias table is deliberately
+   explicit (`XXBT → BTC`), because a prefix rule like "strip a leading X"
+   mangles `XXRP → RP`. A genuinely new legacy-coded asset gets **one line** in
+   `ASSET_ALIASES`, and the injective/total tests must still pass; an alias that
+   collides with an existing canonical symbol is refused by the test, not shipped.
+4. **Never map a reject to a guess.** Resolving to the wrong instrument merges
+   two books silently, which is strictly worse than a reject a human can see. A
+   symbol that cannot be resolved with confidence stays in the rejects table.
+
+---
+
+## 7. A producer wants to change the schema
 
 **Do not** let the change reach the log first and reason about it afterwards.
 
@@ -142,7 +173,7 @@ alignment was made explicit.
 
 ---
 
-## 7. Escalation, and the honest limits
+## 8. Escalation, and the honest limits
 
 | situation | action here | what a real deployment would do |
 |---|---|---|

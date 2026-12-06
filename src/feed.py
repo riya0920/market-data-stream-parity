@@ -153,3 +153,21 @@ def to_engine_ticks(live: list[LiveTick], symbol: str | None = None):
     rows.sort(key=lambda t: (t.event_time_ms, t.seq))
     return [Tick(seq=t.seq, event_time_ms=t.event_time_ms,
                  price_minor=t.price_minor, size=t.size) for t in rows]
+
+
+def engine_ticks_from_records(values, symbol: str | None = None):
+    """Log record VALUES -> engine Ticks, in event-time order.
+
+    The consumer-side twin of `to_engine_ticks`. Bars have to be built from what
+    a consumer actually read OUT of the log. Building them from the recording
+    instead leaves the log beside the path it is meant to be on: a lossy broker
+    or a mangled record could never change a bar, and any parity check across
+    backends passes by construction. tests/test_log_in_path.py pins this.
+    """
+    from .replay import Tick
+
+    rows = [v for v in values if symbol is None or v["symbol"] == symbol]
+    rows.sort(key=lambda v: (v["event_time_ms"], v["seq"]))
+    return [Tick(seq=int(v["seq"]), event_time_ms=int(v["event_time_ms"]),
+                 price_minor=int(v["price_minor"]), size=int(v["size"]))
+            for v in rows]

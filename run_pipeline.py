@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from src.bars import build_batch, build_streaming
-from src.feed import load_recording, to_engine_ticks
+from src.feed import engine_ticks_from_records, load_recording
+from src.instruments import default_table, resolve_ticks
 from src.log import ConsumerGroup, PartitionedLog
 from src.serving import ServingStore, archive_bars, archive_ticks
 
@@ -43,6 +44,13 @@ def main() -> int:
     live = load_recording(RECORDING)
     symbols = sorted({t.symbol for t in live})
 
+    # ---- 0. instrument identity -------------------------------------------
+    # Resolve every wire symbol to one canonical instrument_id BEFORE it enters
+    # the log. A tick that resolves to nothing goes to the rejects table with a
+    # reason -- it is never dropped where nobody would notice.
+    table = default_table()
+    resolved, rejects = resolve_ticks(live, table)
+
     print("=" * 78)
     print("SOURCE: recorded Kraken session")
     print("-" * 78)
@@ -55,12 +63,34 @@ def main() -> int:
     print("so every number below can be re-derived; a live socket cannot support")
     print("a correctness claim because it cannot be replayed.")
 
+    print("\n" + "=" * 78)
+    print("0. INSTRUMENT IDENTITY (Kraken symbol -> canonical instrument_id)")
+    print("-" * 78)
+    print("reference instruments loaded : {}".format(len(table)))
+    print("ticks resolved / rejected    : {:,} / {}".format(len(resolved), len(rejects)))
+    for iid in sorted({iid for _, iid in resolved}):
+        ins = table.get(iid)
+        n = sum(1 for _, x in resolved if x == iid)
+        print("  {:<16} <- {:<8} pair {:<10} {:>5,} ticks".format(
+            iid, ins.ws_name, ins.kraken_pair, n))
+    if rejects:
+        print("REJECTS (symbol -> reason), never dropped silently:")
+        for r in rejects[:10]:
+            print("  {!r} : {}".format(r.symbol, r.reason))
+    print("\nThe wire says BTC/USD, the reference says XBT/USD, the pair key says")
+    print("XXBTZUSD -- all three are one instrument_id. A join on the raw string")
+    print("would split one book into three and lose ticks to the spelling.")
+
     # ---- 1. produce into the log ------------------------------------------
+    # Only resolved ticks enter the log; rejects are held out above, not dropped
+    # here. Each record now carries its instrument_id, so a consumer never has to
+    # re-derive identity from the raw symbol string it happened to be written as.
     log = PartitionedLog(LOG_DIR, partitions=4)
     written = log.append_many([
         (t.symbol, {"seq": t.seq, "event_time_ms": t.event_time_ms,
                     "price_minor": t.price_minor, "size": t.size,
-                    "symbol": t.symbol}) for t in live])
+                    "symbol": t.symbol, "instrument_id": iid})
+        for t, iid in resolved])
 
     print("\n" + "=" * 78)
     print("1. DURABLE PARTITIONED LOG")
@@ -113,25 +143,34 @@ def main() -> int:
     print("number an ops team pages on.")
 
     # ---- 3. bars + archive -------------------------------------------------
+    # Both are built from what each consumer group READ out of the log. An
+    # earlier version built them from the recording (`live`) and threw the
+    # drained records away, so the log sat beside the path instead of on it: a
+    # lossy broker or a mangled record could not change a single bar, and the
+    # rebuild drill compared two copies of the recording.
+    # tests/test_log_in_path.py corrupts what the log hands out and requires the
+    # archived bars and ticks to show it.
     store_rows = 0
-    all_bars = {}
     for symbol in symbols:
-        ticks = to_engine_ticks(
-            [t for t in live if t.symbol == symbol], symbol)
+        ticks = engine_ticks_from_records(per_symbol_ticks[symbol])
         if not ticks:
             continue
         bars, _late, stats = build_streaming(ticks, WIDTH_MS, BOUND_MS)
-        all_bars[symbol] = (bars, ticks)
         archive_bars(bars, symbol, ARCHIVE)
-        archive_ticks(ticks, symbol, ARCHIVE)
         store_rows += len(bars)
 
+    archived_values: dict[str, list] = {s: [] for s in symbols}
     for p in range(log.partitions):
         while True:
             batch = arch_group.poll(p)
             if not batch:
                 break
+            for r in batch:
+                archived_values[r.value["symbol"]].append(r.value)
             arch_group.commit(p, batch[-1].offset + 1)
+    for symbol in symbols:
+        archive_ticks(engine_ticks_from_records(archived_values[symbol]),
+                      symbol, ARCHIVE)
 
     print("\n" + "=" * 78)
     print("3. ARCHIVE (Parquet, partitioned by symbol and hour)")
